@@ -40,6 +40,7 @@ from generative_recommenders.dlrm_v3.configs import (
 )
 from generative_recommenders.dlrm_v3.datasets.dataset import collate_fn, Dataset
 from generative_recommenders.dlrm_v3.utils import get_dataset, MetricsLogger, Profiler
+from generative_recommenders.common import HammerKernel
 from generative_recommenders.modules.dlrm_hstu import DlrmHSTU, DlrmHSTUConfig
 from torch import distributed as dist
 from torch.distributed.optim import (
@@ -174,6 +175,14 @@ def make_model(
         embedding_tables=table_config,
         is_inference=False,
     )
+
+    # Triton on ROCm fails to compile some jagged kernels at our shapes
+    # (PassManager::run failed at make_ttgir). Allow the PyTorch backend as a
+    # global override so AMD smoke runs end-to-end. CUDA paths default to TRITON.
+    kernel_override = os.environ.get("HSTU_HAMMER_KERNEL", "").upper()
+    if kernel_override:
+        model.set_hammer_kernel(HammerKernel[kernel_override])
+        logger.warning(f"HSTU_HAMMER_KERNEL override: {kernel_override}")
 
     return (
         model,

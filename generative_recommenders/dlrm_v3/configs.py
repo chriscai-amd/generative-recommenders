@@ -32,6 +32,23 @@ HSTU_EMBEDDING_DIM = 512  # final DLRMv3 model
 HASH_SIZE = 10_000_000
 HASH_SIZE_1B = 1_000_000_000
 
+# yambda-5b uses a smaller per-table dim so the 11-table cross-feature footprint
+# fits sharded on 8×MI350X. The transducer projects 192→512 internally.
+YAMBDA_EMBEDDING_DIM = 192
+
+# (name, keys, num_embeddings, salt) — single source of truth for both
+# get_embedding_table_config("yambda-5b") and the dataset's cross-hash inputs.
+# Sizes mirror Primus-DLRM/configs/bench_onetrans_large_5b_cross_feat_shampoo.yaml.
+YAMBDA_5B_CROSS_SPECS = [
+    ("user_x_artist",        ("uid", "artist_id"),                  100_000_000, 0),
+    ("user_x_album",         ("uid", "album_id"),                    40_000_000, 0),
+    ("user_x_hour",          ("uid", "hour_of_day"),                 24_000_000, 0),
+    ("item_x_hour",          ("item_id", "hour_of_day"),             40_000_000, 0),
+    ("artist_x_hour",        ("artist_id", "hour_of_day"),           32_000_000, 0),
+    ("user_x_is_organic",    ("uid", "is_organic"),                   2_000_000, 0),
+    ("user_x_artist_x_hour", ("uid", "artist_id", "hour_of_day"),    40_000_000, 0),
+]
+
 
 def get_hstu_configs(dataset: str = "debug") -> DlrmHSTUConfig:
     """
@@ -315,6 +332,84 @@ def get_hstu_configs(dataset: str = "debug") -> DlrmHSTUConfig:
             ),
         ]
         hstu_config.action_weights = [1, 2, 4, 8, 16, 32, 64, 128]
+    elif "yambda" in dataset:
+        assert dataset in ["yambda-5b"]
+        cross_names = [name for (name, _k, _n, _s) in YAMBDA_5B_CROSS_SPECS]
+        # Smaller per-table dim for yambda (see YAMBDA_EMBEDDING_DIM); transducer
+        # still projects to 512.
+        hstu_config.hstu_embedding_table_dim = YAMBDA_EMBEDDING_DIM
+        hstu_config.hstu_transducer_embedding_dim = 512
+        hstu_config.max_seq_len = 8192
+        hstu_config.max_num_candidates = 1
+        hstu_config.max_num_candidates_inference = 1
+        # Per dlrm_hstu convention (see streaming-100b/movielens):
+        #  - user_embedding_feature_names = UIH-side post-id features + contextual features.
+        #    After main_forward merges UIH + candidate, only these entries hold the merged
+        #    sequence (used by user-side transducer).
+        #  - item_embedding_feature_names = candidate-side names only. _item_forward
+        #    concats these along dim=-1 to feed the item MLP (per-candidate, not per-position).
+        hstu_config.user_embedding_feature_names = (
+            ["uid"]
+            + cross_names
+            + ["item_id", "artist_id", "album_id"]
+        )
+        hstu_config.item_embedding_feature_names = [
+            "item_candidate_id",
+            "item_candidate_artist_id",
+            "item_candidate_album_id",
+        ]
+        hstu_config.uih_post_id_feature_name = "item_id"
+        hstu_config.uih_action_time_feature_name = "action_timestamp"
+        hstu_config.uih_weight_feature_name = "action_weight"
+        hstu_config.candidates_querytime_feature_name = "item_query_time"
+        hstu_config.candidates_weight_feature_name = "item_action_weight"
+        hstu_config.candidates_watchtime_feature_name = "item_dummy_watchtime"
+        hstu_config.action_weights = [1, 2, 4]  # lp, like, skip bits
+        hstu_config.contextual_feature_to_max_length = {
+            "uid": 1,
+            **{name: 1 for name in cross_names},
+        }
+        hstu_config.contextual_feature_to_min_uih_length = {
+            "uid": 0,
+            **{name: 0 for name in cross_names},
+        }
+        # uih names map to candidate names (no name collisions allowed):
+        # item_id/artist_id/album_id appear with prefix "item_" on candidate side.
+        hstu_config.merge_uih_candidate_feature_mapping = [
+            ("item_id", "item_candidate_id"),
+            ("artist_id", "item_candidate_artist_id"),
+            ("album_id", "item_candidate_album_id"),
+            ("action_weight", "item_action_weight"),
+            ("action_timestamp", "item_query_time"),
+            ("dummy_watch_time", "item_dummy_watchtime"),
+        ]
+        hstu_config.hstu_uih_feature_names = (
+            ["uid"]
+            + cross_names
+            + [
+                "item_id",
+                "artist_id",
+                "album_id",
+                "action_weight",
+                "action_timestamp",
+                "dummy_watch_time",
+            ]
+        )
+        hstu_config.hstu_candidate_feature_names = [
+            "item_candidate_id",
+            "item_candidate_artist_id",
+            "item_candidate_album_id",
+            "item_query_time",
+            "item_action_weight",
+            "item_dummy_watchtime",
+        ]
+        hstu_config.multitask_configs = [
+            TaskConfig(
+                task_name="listen_plus",
+                task_weight=1,  # matches action_weights[0] (lp bit)
+                task_type=MultitaskTaskType.BINARY_CLASSIFICATION,
+            )
+        ]
     else:
         hstu_config.user_embedding_feature_names = [
             "uih_post_id",
@@ -539,6 +634,47 @@ def get_embedding_table_config(dataset: str = "debug") -> Dict[str, EmbeddingCon
                 feature_names=["register_days_range"],
             ),
         }
+    elif "yambda" in dataset:
+        assert dataset in ["yambda-5b"]
+        tables: Dict[str, EmbeddingConfig] = {
+            "item_id": EmbeddingConfig(
+                num_embeddings=9_390_000,
+                embedding_dim=YAMBDA_EMBEDDING_DIM,
+                name="item_id",
+                data_type=DataType.FP16,
+                feature_names=["item_id", "item_candidate_id"],
+            ),
+            "artist_id": EmbeddingConfig(
+                num_embeddings=1_290_000,
+                embedding_dim=YAMBDA_EMBEDDING_DIM,
+                name="artist_id",
+                data_type=DataType.FP16,
+                feature_names=["artist_id", "item_candidate_artist_id"],
+            ),
+            "album_id": EmbeddingConfig(
+                num_embeddings=3_370_000,
+                embedding_dim=YAMBDA_EMBEDDING_DIM,
+                name="album_id",
+                data_type=DataType.FP16,
+                feature_names=["album_id", "item_candidate_album_id"],
+            ),
+            "uid": EmbeddingConfig(
+                num_embeddings=1_000_000,
+                embedding_dim=YAMBDA_EMBEDDING_DIM,
+                name="uid",
+                data_type=DataType.FP16,
+                feature_names=["uid"],
+            ),
+        }
+        for name, _keys, num_embeddings, _salt in YAMBDA_5B_CROSS_SPECS:
+            tables[name] = EmbeddingConfig(
+                num_embeddings=num_embeddings,
+                embedding_dim=YAMBDA_EMBEDDING_DIM,
+                name=name,
+                data_type=DataType.FP16,
+                feature_names=[name],
+            )
+        return tables
     else:
         return {
             "post_id": EmbeddingConfig(

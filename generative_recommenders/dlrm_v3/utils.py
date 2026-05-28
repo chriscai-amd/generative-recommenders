@@ -34,6 +34,7 @@ from generative_recommenders.dlrm_v3.datasets.synthetic_movie_lens import (
 from generative_recommenders.dlrm_v3.datasets.synthetic_streaming import (
     DLRMv3SyntheticStreamingDataset,
 )
+from generative_recommenders.dlrm_v3.datasets.yambda import DLRMv3YambdaDataset
 from generative_recommenders.modules.multitask_module import (
     MultitaskTaskType,
     TaskConfig,
@@ -378,6 +379,7 @@ SUPPORTED_DATASETS = [
     "streaming-200b",
     "streaming-100b",
     "sampled-streaming-100b",
+    "yambda-5b",
 ]
 
 
@@ -487,6 +489,21 @@ def get_dataset(name: str, new_path_prefix: str = ""):
                 "num_users": 5_000_000,
                 "num_items": 1_000_000_000,
                 "num_categories": 128,
+            },
+        )
+    if name == "yambda-5b":
+        from generative_recommenders.dlrm_v3.configs import YAMBDA_5B_CROSS_SPECS
+
+        return (
+            DLRMv3YambdaDataset,
+            {
+                # Layout: <new_path_prefix>/processed_5b/{train_sessions.parquet,...}
+                # and <new_path_prefix>/shared_metadata/{artist,album}_item_mapping.parquet.
+                "processed_dir": os.path.join(new_path_prefix, "processed_5b"),
+                "metadata_dir": os.path.join(new_path_prefix, "shared_metadata"),
+                "history_length": 2048,
+                "scan_window": 20000,
+                "cross_specs": YAMBDA_5B_CROSS_SPECS,
             },
         )
     if name == "sampled-streaming-100b":

@@ -21,7 +21,11 @@ in the DLRMv3 dataset pipeline.
 """
 
 import json
-from typing import List, Tuple
+import struct
+from typing import Dict, List, Sequence, Tuple
+
+import numpy as np
+import xxhash
 
 
 def json_loads(
@@ -99,3 +103,44 @@ def maybe_truncate_seq(
     if y_len > max_seq_len:
         y = y[:max_seq_len]
     return y
+
+
+def xxhash_cross(
+    anchor: Dict[str, int],
+    keys: Sequence[str],
+    table_size: int,
+    salt: int = 0,
+) -> int:
+    """xxhash64(seed=salt) over little-endian int64 concat(anchor[k] for k in keys), mod table_size.
+
+    Bit-identical to primus_dlrm.data.hashing.cross_hash_nway — embedding rows
+    are interchangeable with Primus-trained ones.
+    """
+    n = len(keys)
+    assert n >= 2, f"xxhash_cross needs >=2 keys, got {n}"
+    digest = xxhash.xxh64(seed=salt)
+    digest.update(struct.Struct(f"<{n}q").pack(*(int(anchor[k]) for k in keys)))
+    return digest.intdigest() % table_size
+
+
+def xxhash_cross_batch(
+    arr_by_key: Dict[str, np.ndarray],
+    keys: Sequence[str],
+    table_size: int,
+    salt: int = 0,
+) -> np.ndarray:
+    """Vectorised xxhash_cross over equal-length int64 arrays (one per key)."""
+    n = len(keys)
+    assert n >= 2
+    cols = [np.asarray(arr_by_key[k], dtype=np.int64).ravel() for k in keys]
+    length = cols[0].shape[0]
+    for c in cols:
+        assert c.shape[0] == length
+    pack = struct.Struct(f"<{n}q").pack
+    digest_cls = xxhash.xxh64
+    out = np.empty(length, dtype=np.int64)
+    for i in range(length):
+        d = digest_cls(seed=salt)
+        d.update(pack(*(int(c[i]) for c in cols)))
+        out[i] = d.intdigest() % table_size
+    return out

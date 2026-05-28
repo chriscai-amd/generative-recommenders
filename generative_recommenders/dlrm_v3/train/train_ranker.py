@@ -52,6 +52,7 @@ SUPPORTED_CONFIGS = {
     "streaming-400m": "streaming_400m.gin",
     "streaming-200b": "streaming_200b.gin",
     "streaming-100b": "streaming_100b.gin",
+    "yambda-5b": "yambda_5b.gin",
 }
 
 

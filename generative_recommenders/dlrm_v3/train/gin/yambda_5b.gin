@@ -42,4 +42,6 @@ train_eval_loop.eval_frequency = 500
 
 # logger variables
 MetricsLogger.tensorboard_log_path = "/tmp/tb/yambda_5b/"
+MetricsLogger.world_size = 8
+MetricsLogger.auc_threshold = 0.80275
 save_dmp_checkpoint.path = "/apps/chcai/ckpts/yambda_5b/"

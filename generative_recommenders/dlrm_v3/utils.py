@@ -20,6 +20,7 @@ mlperf dlrm_v3 inference benchmarking tool.
 import contextlib
 import logging
 import os
+import time
 from typing import Callable, Dict, List, Optional
 
 import gin
@@ -42,6 +43,7 @@ from generative_recommenders.modules.multitask_module import (
 from torch.profiler import profile, profiler, ProfilerActivity  # pyre-ignore [21]
 from torch.utils.tensorboard import SummaryWriter
 from torchrec.metrics.accuracy import AccuracyMetricComputation
+from torchrec.metrics.auc import AUCMetricComputation
 from torchrec.metrics.gauc import GAUCMetricComputation
 from torchrec.metrics.mae import MAEMetricComputation
 from torchrec.metrics.mse import MSEMetricComputation
@@ -170,6 +172,8 @@ class MetricsLogger:
         device: torch.device,
         rank: int,
         tensorboard_log_path: str = "",
+        world_size: int = 1,
+        auc_threshold: Optional[float] = None,
     ) -> None:
         self.multitask_configs: List[TaskConfig] = multitask_configs
         all_classification_tasks: List[str] = [
@@ -217,6 +221,14 @@ class MetricsLogger:
                         window_size=window_size,
                     ).to(device)
                 )
+                self.class_metrics[mode].append(
+                    AUCMetricComputation(
+                        my_rank=rank,
+                        batch_size=batch_size,
+                        n_tasks=len(all_classification_tasks),
+                        window_size=window_size,
+                    ).to(device)
+                )
 
         self.regression_metrics: Dict[str, List[RecMetricComputation]] = {
             "train": [],
@@ -246,6 +258,19 @@ class MetricsLogger:
         if tensorboard_log_path != "":
             self.tb_logger = SummaryWriter(log_dir=tensorboard_log_path, purge_step=0)
             self.tb_logger.flush()
+
+        # Throughput / time-to-target tracking. Counters are train-only; eval
+        # samples are not relevant for headline samples/sec numbers.
+        self._world_size: int = max(1, int(world_size))
+        self._auc_threshold: Optional[float] = auc_threshold
+        self._time_to_target_logged: bool = False
+        self._perf_t_start: float = time.perf_counter()
+        self._perf_t_window: float = self._perf_t_start
+        self._perf_steps_in_window: int = 0
+        self._perf_total_samples: int = 0
+        self._perf_samples_counter: torch.Tensor = torch.zeros(
+            1, dtype=torch.long, device=device
+        )
 
     @property
     def all_metrics(self) -> Dict[str, List[RecMetricComputation]]:
@@ -293,6 +318,13 @@ class MetricsLogger:
                     weights=weights,
                 )
         self.global_step[mode] += 1
+        if mode == "train":
+            # Accumulate on-device to avoid a per-step GPU->CPU sync; we read
+            # the counter only at compute_and_log boundaries.
+            self._perf_samples_counter += num_candidates.sum().to(
+                self._perf_samples_counter.dtype
+            )
+            self._perf_steps_in_window += 1
 
     def compute(self, mode: str = "train") -> Dict[str, float]:
         """
@@ -354,6 +386,66 @@ class MetricsLogger:
                         data_value.detach().clone().cpu(),
                         global_step=self.global_step[mode],
                     )
+
+        # Throughput metrics (train only). One GPU->CPU sync per call.
+        if mode == "train" and self._perf_steps_in_window > 0:
+            now = time.perf_counter()
+            dt = max(now - self._perf_t_window, 1e-6)
+            n_samples = int(self._perf_samples_counter.item())
+            self._perf_total_samples += n_samples
+            local_sps = n_samples / dt
+            global_sps = local_sps * self._world_size
+            step_ms = dt * 1000.0 / self._perf_steps_in_window
+            elapsed = now - self._perf_t_start
+            step = self.global_step["train"]
+            self.tb_logger.add_scalar(
+                "perf/train_samples_per_sec_local", local_sps, global_step=step
+            )
+            self.tb_logger.add_scalar(
+                "perf/train_samples_per_sec_global", global_sps, global_step=step
+            )
+            self.tb_logger.add_scalar(
+                "perf/train_step_time_ms", step_ms, global_step=step
+            )
+            self.tb_logger.add_scalar(
+                "perf/train_total_samples", self._perf_total_samples, global_step=step
+            )
+            self.tb_logger.add_scalar(
+                "perf/train_elapsed_sec", elapsed, global_step=step
+            )
+            logger.info(
+                f"train - Step {step} perf: local_sps={local_sps:.1f} "
+                f"global_sps={global_sps:.1f} step_ms={step_ms:.2f} "
+                f"elapsed_sec={elapsed:.1f} total_samples={self._perf_total_samples}"
+            )
+            self._perf_t_window = now
+            self._perf_steps_in_window = 0
+            self._perf_samples_counter.zero_()
+
+        # Time-to-target: latch wall-clock once any task's AUC crosses threshold.
+        # Matches MLPerf DLRM-DCNv2 reporting style (default upstream target 0.80275).
+        if (
+            self._auc_threshold is not None
+            and not self._time_to_target_logged
+        ):
+            for key, val in all_computed_metrics.items():
+                metric_short = key.split("/")[-2] if "/" in key else key
+                if metric_short.endswith("auc") and not metric_short.endswith("gauc"):
+                    if float(val) >= self._auc_threshold:
+                        ttt = time.perf_counter() - self._perf_t_start
+                        self.tb_logger.add_scalar(
+                            f"perf/time_to_auc_{self._auc_threshold:.5f}_sec",
+                            ttt,
+                            global_step=self.global_step[mode],
+                        )
+                        logger.info(
+                            f"REACHED AUC>={self._auc_threshold} on {key}="
+                            f"{float(val):.6f} at elapsed_sec={ttt:.2f} "
+                            f"step={self.global_step[mode]}"
+                        )
+                        self._time_to_target_logged = True
+                        break
+
         return all_computed_metrics
 
     def reset(self, mode: str = "train"):

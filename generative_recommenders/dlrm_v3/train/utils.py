@@ -120,6 +120,34 @@ class HammerToTorchDataset(TorchDataset):
         return samples
 
 
+class _ChainedRanges:
+    """O(1) __len__ + O(log K) __getitem__ over a sequence of `range`s.
+
+    Lets `torch.utils.data.Subset(dataset, _ChainedRanges([r1, r2, ...]))`
+    avoid materializing a Python list of all per-block indices (which at
+    multi-billion totals is ~28 B/int and dominates host RAM).
+    """
+
+    def __init__(self, ranges: List[range]) -> None:
+        self._ranges: List[range] = list(ranges)
+        offsets = [0]
+        for r in self._ranges:
+            offsets.append(offsets[-1] + len(r))
+        self._offsets: List[int] = offsets
+
+    def __len__(self) -> int:
+        return self._offsets[-1]
+
+    def __getitem__(self, idx: int) -> int:
+        import bisect
+        if idx < 0:
+            idx += self._offsets[-1]
+        if idx < 0 or idx >= self._offsets[-1]:
+            raise IndexError(idx)
+        bucket = bisect.bisect_right(self._offsets, idx) - 1
+        return self._ranges[bucket][idx - self._offsets[bucket]]
+
+
 class ChunkDistributedSampler(DistributedSampler[_T_co]):
     """
     Each rank reads a contiguous chunk (trunk) of the input data
@@ -147,16 +175,22 @@ class ChunkDistributedSampler(DistributedSampler[_T_co]):
         if self.shuffle:
             g = torch.Generator()
             g.manual_seed(self.seed + self.epoch * 1001 + int(self.rank))
-            indices = torch.randperm(self.num_samples, generator=g).tolist()
+            indices_t = torch.randperm(self.num_samples, generator=g)
         else:
-            indices = list(range(self.num_samples))
+            indices_t = torch.arange(self.num_samples)
         assert self.drop_last is True, (
             "drop_last must be True for ChunkDistributedSampler"
         )
-        indices = [i + self.num_samples * self.rank for i in indices]
-
-        assert len(indices) == self.num_samples
-        return iter(indices)
+        indices_t = indices_t + (self.num_samples * int(self.rank))
+        assert indices_t.numel() == self.num_samples
+        # Iterate via the numpy view, NOT directly over the tensor: iter(Tensor)
+        # calls Tensor.unbind(0) which eagerly materializes one zero-dim Tensor
+        # object per element (~600 B each). For 40 M eval / 525 M train samples
+        # that's 24 GB / 315 GB of [heap] growth per rank, blowing host RAM
+        # before the first batch. numpy's iter yields one Python int at a time
+        # with O(1) extra memory.
+        indices_np = indices_t.numpy()
+        return (int(x) for x in indices_np)
 
     def set_epoch(self, epoch: int) -> None:
         logger.warning(f"Setting epoch to {epoch}")
@@ -174,6 +208,7 @@ def make_model(
         hstu_configs=hstu_config,
         embedding_tables=table_config,
         is_inference=False,
+        bf16_training=False,
     )
 
     # Triton on ROCm fails to compile some jagged kernels at our shapes
@@ -281,12 +316,15 @@ def make_optimizer_and_shard(
                         sparse_opt_cls, [param], sparse_opt_args
                     )
     sharders = get_default_sharders()
+    # MI350X has 288 GiB HBM3e per GPU; the 160 GiB cap was sized for older parts.
+    # Matches Primus-DLRM (hbm_cap_gb: 260) which runs the same 5b cross-feat
+    # table set on the same hardware without host materialization.
     planner = EmbeddingShardingPlanner(
         topology=Topology(
             local_world_size=world_size,
             world_size=world_size,
             compute_device="cuda",
-            hbm_cap=160 * 1024 * 1024 * 1024,
+            hbm_cap=260 * 1024 * 1024 * 1024,
             ddr_cap=32 * 1024 * 1024 * 1024,
         )
     )
@@ -374,6 +412,7 @@ def make_train_test_dataloaders(
     num_workers: int = 0,
     num_blocks: int = 1,
     prefetch_factor: Optional[int] = None,
+    eval_batch_size: Optional[int] = None,
 ) -> Tuple[DataLoader, DataLoader]:
     dataset_class, kwargs = get_dataset(
         name=dataset_type, new_path_prefix=new_path_prefix
@@ -387,18 +426,32 @@ def make_train_test_dataloaders(
     total_items = dataset.dataset.get_item_count()
     items_per_block = total_items // num_blocks
     train_size_per_block = round(train_split_percentage * items_per_block)
-    train_inds, test_inds = [], []
-    for i in range(num_blocks):
-        train_inds.extend(
+    # Avoid `extend(range(...))` which materializes a Python list of all sample
+    # indices — at 3.2B yambda samples × 28 bytes/int ≈ 90 GB/rank just for
+    # train_inds. Subset accepts any sequence with O(1) __len__ and __getitem__,
+    # so pass range objects (or a tiny chained view) directly.
+    if num_blocks == 1:
+        train_inds = range(0, train_size_per_block)
+        test_inds = range(train_size_per_block, items_per_block)
+    else:
+        train_inds = _ChainedRanges([
             range(i * items_per_block, i * items_per_block + train_size_per_block)
-        )
-        test_inds.extend(
+            for i in range(num_blocks)
+        ])
+        test_inds = _ChainedRanges([
             range(i * items_per_block + train_size_per_block, (i + 1) * items_per_block)
-        )
+            for i in range(num_blocks)
+        ])
     train_set = torch.utils.data.Subset(dataset, train_inds)
     test_set = torch.utils.data.Subset(dataset, test_inds)
 
-    # Wrap dataset with dataloader
+    # When the parent rank is started via mp.start_processes(start_method="spawn"),
+    # torch.multiprocessing's default Process context is also "spawn". DataLoader
+    # then pickles `self._dataset` to send to each worker — which for our mmap'd
+    # 211 GB yambda store materializes the entire dataset into the parent's anon
+    # memory (~230 GB/rank). Forcing "fork" lets workers inherit the parent's
+    # mmap'd pages via COW with zero extra anon.
+    mp_ctx = "fork" if num_workers and num_workers > 0 else None
     train_dataloader = DataLoader(
         dataset=train_set,
         batch_size=batch_size,
@@ -408,16 +461,18 @@ def make_train_test_dataloaders(
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         sampler=ChunkDistributedSampler(train_set, drop_last=True, shuffle=True),
+        multiprocessing_context=mp_ctx,
     )
     test_dataloader = DataLoader(
         dataset=test_set,
-        batch_size=batch_size,
+        batch_size=eval_batch_size if eval_batch_size is not None else batch_size,
         shuffle=False,
         collate_fn=collate_fn,
         drop_last=True,
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         sampler=ChunkDistributedSampler(test_set, drop_last=True, shuffle=True),
+        multiprocessing_context=mp_ctx,
     )
     return train_dataloader, test_dataloader
 
@@ -571,10 +626,9 @@ def train_eval_loop(
     eval_batch_idx: int = start_eval_batch_idx
     profiler = Profiler(rank, active=10) if output_trace else None
     assert train_dataloader is not None and eval_dataloader is not None
+
     eval_data_iterator = iter(eval_dataloader)
     train_data_iterator = iter(train_dataloader)
-    # metric_logger.reset(mode="train")
-    # metric_logger.reset(mode="eval")
 
     for epoch in range(num_epochs):
         train_dataloader.sampler.set_epoch(epoch)  # pyre-ignore [16]
@@ -600,6 +654,7 @@ def train_eval_loop(
             )
             # pyre-ignore
             sum(aux_losses.values()).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             metric_logger.update(
                 mode="train",

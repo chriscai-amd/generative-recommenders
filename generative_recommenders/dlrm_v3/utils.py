@@ -43,12 +43,37 @@ from generative_recommenders.modules.multitask_module import (
 from torch.profiler import profile, profiler, ProfilerActivity  # pyre-ignore [21]
 from torch.utils.tensorboard import SummaryWriter
 from torchrec.metrics.accuracy import AccuracyMetricComputation
-from torchrec.metrics.auc import AUCMetricComputation
+from torchrec.metrics.auc import AUCMetricComputation, compute_auc
 from torchrec.metrics.gauc import GAUCMetricComputation
 from torchrec.metrics.mae import MAEMetricComputation
+from torchrec.metrics.metrics_namespace import MetricName, MetricPrefix
 from torchrec.metrics.mse import MSEMetricComputation
 from torchrec.metrics.ne import NEMetricComputation
-from torchrec.metrics.rec_metric import RecMetricComputation
+from torchrec.metrics.rec_metric import (
+    MetricComputationReport,
+    RecMetricComputation,
+)
+
+
+class LifetimeAUCMetricComputation(AUCMetricComputation):
+    """AUC over all predictions seen so far (uncapped buffer); emits with the LIFETIME prefix."""
+
+    def _compute(self) -> List[MetricComputationReport]:
+        from typing import cast as _cast
+        from torchrec.metrics.auc import LABELS, PREDICTIONS, WEIGHTS
+        return [
+            MetricComputationReport(
+                name=MetricName.AUC,
+                metric_prefix=MetricPrefix.LIFETIME,
+                value=compute_auc(
+                    self._n_tasks,
+                    _cast(List[torch.Tensor], getattr(self, PREDICTIONS)),
+                    _cast(List[torch.Tensor], getattr(self, LABELS)),
+                    _cast(List[torch.Tensor], getattr(self, WEIGHTS)),
+                    self._apply_bin,
+                ),
+            )
+        ]
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("utils")
@@ -227,6 +252,14 @@ class MetricsLogger:
                         batch_size=batch_size,
                         n_tasks=len(all_classification_tasks),
                         window_size=window_size,
+                    ).to(device)
+                )
+                self.class_metrics[mode].append(
+                    LifetimeAUCMetricComputation(
+                        my_rank=rank,
+                        batch_size=batch_size,
+                        n_tasks=len(all_classification_tasks),
+                        window_size=10_000_000,
                     ).to(device)
                 )
 
@@ -591,9 +624,13 @@ def get_dataset(name: str, new_path_prefix: str = ""):
             {
                 # Layout: <new_path_prefix>/processed_5b/{train_sessions.parquet,...}
                 # and <new_path_prefix>/shared_metadata/{artist,album}_item_mapping.parquet.
+                # The dataset auto-builds a MAP_SHARED-mmap'd cache of the
+                # flat columns + LISTEN-anchor positions under
+                # <processed_dir>/hstu_cache_L<history_length>/ on first use;
+                # all ranks on a node share the same physical pages.
                 "processed_dir": os.path.join(new_path_prefix, "processed_5b"),
                 "metadata_dir": os.path.join(new_path_prefix, "shared_metadata"),
-                "history_length": 2048,
+                "history_length": 4096,
                 "scan_window": 20000,
                 "cross_specs": YAMBDA_5B_CROSS_SPECS,
             },

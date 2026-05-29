@@ -32,9 +32,7 @@ HSTU_EMBEDDING_DIM = 512  # final DLRMv3 model
 HASH_SIZE = 10_000_000
 HASH_SIZE_1B = 1_000_000_000
 
-# yambda-5b uses a smaller per-table dim so the 11-table cross-feature footprint
-# fits sharded on 8×MI350X. The transducer projects 192→512 internally.
-YAMBDA_EMBEDDING_DIM = 192
+YAMBDA_EMBEDDING_DIM = 512
 
 # (name, keys, num_embeddings, salt) — single source of truth for both
 # get_embedding_table_config("yambda-5b") and the dataset's cross-hash inputs.
@@ -641,28 +639,28 @@ def get_embedding_table_config(dataset: str = "debug") -> Dict[str, EmbeddingCon
                 num_embeddings=9_390_000,
                 embedding_dim=YAMBDA_EMBEDDING_DIM,
                 name="item_id",
-                data_type=DataType.FP16,
+                data_type=DataType.FP32,
                 feature_names=["item_id", "item_candidate_id"],
             ),
             "artist_id": EmbeddingConfig(
                 num_embeddings=1_290_000,
                 embedding_dim=YAMBDA_EMBEDDING_DIM,
                 name="artist_id",
-                data_type=DataType.FP16,
+                data_type=DataType.FP32,
                 feature_names=["artist_id", "item_candidate_artist_id"],
             ),
             "album_id": EmbeddingConfig(
                 num_embeddings=3_370_000,
                 embedding_dim=YAMBDA_EMBEDDING_DIM,
                 name="album_id",
-                data_type=DataType.FP16,
+                data_type=DataType.FP32,
                 feature_names=["album_id", "item_candidate_album_id"],
             ),
             "uid": EmbeddingConfig(
                 num_embeddings=1_000_000,
                 embedding_dim=YAMBDA_EMBEDDING_DIM,
                 name="uid",
-                data_type=DataType.FP16,
+                data_type=DataType.FP32,
                 feature_names=["uid"],
             ),
         }
@@ -671,7 +669,7 @@ def get_embedding_table_config(dataset: str = "debug") -> Dict[str, EmbeddingCon
                 num_embeddings=num_embeddings,
                 embedding_dim=YAMBDA_EMBEDDING_DIM,
                 name=name,
-                data_type=DataType.FP16,
+                data_type=DataType.FP32,
                 feature_names=[name],
             )
         return tables

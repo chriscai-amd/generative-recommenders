@@ -1,6 +1,6 @@
-batch_size = 256
-num_workers = 4
-prefetch_factor = 4
+batch_size = 32
+num_workers = 1
+prefetch_factor = 2
 dataset = "yambda-5b"
 
 # model parameters
@@ -24,21 +24,24 @@ sparse_optimizer_factory_and_class.betas = (0.95, 0.999)
 
 # dataloader configs
 make_train_test_dataloaders.batch_size = %batch_size
+make_train_test_dataloaders.eval_batch_size = 32
 make_train_test_dataloaders.dataset_type = %dataset
 make_train_test_dataloaders.train_split_percentage = 0.90
-make_train_test_dataloaders.new_path_prefix = "/apps/chcai/dlrm_data/smoke_subset_5b"
+make_train_test_dataloaders.new_path_prefix = "/apps/chcai/dlrm_data"
 make_train_test_dataloaders.num_workers = %num_workers
 make_train_test_dataloaders.prefetch_factor = %prefetch_factor
 make_train_test_dataloaders.num_blocks = 1
 
 get_dataset.name = %dataset
-get_dataset.new_path_prefix = "/apps/chcai/dlrm_data/smoke_subset_5b"
+get_dataset.new_path_prefix = "/apps/chcai/dlrm_data"
 
 # train-eval loop variables (yambda is non-streaming)
 train_eval_loop.num_epochs = 1
 train_eval_loop.output_trace = False
 train_eval_loop.metric_log_frequency = 50
-train_eval_loop.eval_frequency = 500
+train_eval_loop.eval_frequency = 5000
+train_eval_loop.num_eval_batches = 500
+train_eval_loop.checkpoint_frequency = 1000000000  # disable mid-training checkpoints (disk-full guard)
 
 # logger variables
 MetricsLogger.tensorboard_log_path = "/tmp/tb/yambda_5b/"

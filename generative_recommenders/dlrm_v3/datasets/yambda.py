@@ -22,9 +22,11 @@ so embedding rows are interchangeable.
 """
 
 import logging
+import mmap as _mmap_mod
 import os
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import polars as pl
@@ -35,6 +37,28 @@ from generative_recommenders.modules.dlrm_hstu import DlrmHSTUConfig
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 logger = logging.getLogger(__name__)
+
+
+def _load_npy_readonly(path: Union[str, Path]) -> np.ndarray:
+    # MAP_SHARED + PROT_READ so the kernel does not charge the mapping against
+    # vm.overcommit_memory=2 limits. numpy's mmap_mode='r' uses MAP_PRIVATE and
+    # reserves per-process commit; at 8 ranks × ~190 GB store, that OOMs.
+    path = Path(path)
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        if version[0] == 1:
+            shape, _, dtype = np.lib.format.read_array_header_1_0(f)
+        else:
+            shape, _, dtype = np.lib.format.read_array_header_2_0(f)
+        offset = f.tell()
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        buf = _mmap_mod.mmap(fd, 0, access=_mmap_mod.ACCESS_READ)
+    finally:
+        os.close(fd)
+    arr = np.ndarray(shape, dtype=dtype, buffer=buf, offset=offset)
+    arr.flags.writeable = False
+    return arr
 
 # Match primus_dlrm.data.preprocessing.EVENT_TYPE_MAP / dataset.LISTEN_PLUS_THRESHOLD
 LISTEN_TYPE = 0
@@ -54,6 +78,16 @@ class _FlatEventStore:
     numpy columns + per-user `(start, end)` index arrays. Cache-compatible
     layout, but writes nothing (rebuilds from parquet each construction).
     """
+
+    # On-disk column layout written by Primus-DLRM's FlatEventStore.save_mmap.
+    # Bit-identical to that schema so the cache is interchangeable.
+    _MMAP_COLS = (
+        "flat_uid", "flat_item_ids", "flat_timestamps",
+        "flat_event_types", "flat_played_ratio",
+        "flat_is_listen_plus", "flat_is_like", "flat_is_skip",
+        "flat_is_organic",
+        "user_start", "user_end", "unique_uids",
+    )
 
     def __init__(self, sessions_df: pl.DataFrame) -> None:
         logger.info("Building flat event store from sessions...")
@@ -88,11 +122,47 @@ class _FlatEventStore:
         self.user_end: np.ndarray = np.full(max_uid, -1, dtype=np.int64)
         self.user_start[uid_vals] = starts
         self.user_end[uid_vals] = ends
+        self.unique_uids: np.ndarray = uid_vals
         self.num_users: int = len(uid_vals)
         self.total_events: int = len(self.flat_item_ids)
         logger.info(
             f"FlatEventStore: {self.total_events:,} events, {self.num_users:,} users"
         )
+
+    @classmethod
+    def load_mmap(cls, cache_dir: Union[str, Path]) -> "_FlatEventStore":
+        """Load flat columns by MAP_SHARED+PROT_READ from a prebuilt cache.
+        All ranks on a node share the same physical pages."""
+        import json as _json
+        cache_dir = Path(cache_dir)
+        with open(cache_dir / "store_meta.json") as f:
+            meta = _json.load(f)
+        store = object.__new__(cls)
+        for name in cls._MMAP_COLS:
+            setattr(store, name, _load_npy_readonly(cache_dir / f"{name}.npy"))
+        store.num_users = int(meta["num_users"])
+        store.total_events = int(meta["total_events"])
+        logger.info(
+            f"FlatEventStore mmap from {cache_dir}: "
+            f"{store.total_events:,} events, {store.num_users:,} users"
+        )
+        return store
+
+    def save_mmap(self, cache_dir: Union[str, Path]) -> None:
+        """Persist flat columns to disk as .npy, then write a sentinel.
+        Subsequent runs (any rank, any node sharing the FS) load via mmap."""
+        import json as _json
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for name in self._MMAP_COLS:
+            np.save(cache_dir / f"{name}.npy", getattr(self, name))
+        with open(cache_dir / "store_meta.json", "w") as f:
+            _json.dump(
+                {"num_users": self.num_users, "total_events": self.total_events}, f
+            )
+        # Sentinel — readers check this before mmap'ing to avoid partial files.
+        (cache_dir / "_READY").touch()
+        logger.info(f"FlatEventStore saved to {cache_dir}")
 
 
 class DLRMv3YambdaDataset(DLRMv3RandomDataset):
@@ -117,6 +187,7 @@ class DLRMv3YambdaDataset(DLRMv3RandomDataset):
         history_length: int = 2048,
         scan_window: int = 20000,
         cross_specs: Optional[Sequence[Tuple[str, Sequence[str], int, int]]] = None,
+        cache_dir: Optional[str] = None,
         is_inference: bool = False,
         *args,
         **kwargs,
@@ -126,6 +197,7 @@ class DLRMv3YambdaDataset(DLRMv3RandomDataset):
         self._metadata_dir: str = metadata_dir
         self._history_length: int = history_length
         self._scan_window: int = scan_window
+        self._cache_dir: Optional[str] = cache_dir
         self._cross_specs: List[Tuple[str, Tuple[str, ...], int, int]] = [
             (name, tuple(keys), n, s) for (name, keys, n, s) in (cross_specs or [])
         ]
@@ -133,9 +205,187 @@ class DLRMv3YambdaDataset(DLRMv3RandomDataset):
         self._action_weights: List[int] = hstu_config.action_weights
 
         self._load_metadata(metadata_dir)
-        sessions = pl.read_parquet(os.path.join(processed_dir, "train_sessions.parquet"))
-        self.store: _FlatEventStore = _FlatEventStore(sessions)
-        self._build_sample_positions()
+        # Build-once-mmap-many: first rank to arrive acquires the build lock
+        # and explodes the parquet (one ~190 GB in-memory pass), then writes
+        # flat .npy columns + _READY sentinel. All ranks (including the
+        # builder, after dropping its in-memory copy) reload via MAP_SHARED+
+        # PROT_READ — kernel shares physical pages across ranks so the steady-
+        # state per-rank RSS for the dataset is ~0.
+        if cache_dir is None:
+            cache_dir = os.path.join(processed_dir, f"hstu_cache_L{history_length}")
+        self._cache_dir = cache_dir
+        self._ensure_cache_built(cache_dir, processed_dir, history_length)
+        self.store: _FlatEventStore = _FlatEventStore.load_mmap(cache_dir)
+        # Mmap the positions file built alongside the flat columns.
+        self._positions: np.ndarray = _load_npy_readonly(
+            os.path.join(cache_dir, f"positions_L{history_length}.npy")
+        )
+        logger.info(
+            f"Yambda dataset ready: {self.store.total_events:,} events, "
+            f"{len(self._positions):,} training positions"
+        )
+
+    @staticmethod
+    def _ensure_cache_built(
+        cache_dir: str, processed_dir: str, history_length: int
+    ) -> None:
+        """File-locked one-shot build with column-at-a-time explode.
+
+        A naive `pl.read_parquet(...).explode([5 list cols])` peaks at ~1.6 TB
+        on the 5b dataset (polars holds input list-columns + dense output +
+        parallel-worker scratch all together). Instead we:
+          1) Read parquet + sort once (sorted list-column DF, ~80 GB).
+          2) For each output column: select that single list, explode, write
+             .npy, drop. Bounds incremental peak to one column (~38 GB).
+          3) Derive bool flags and indices from the on-disk mmaps.
+
+        Peak RAM: ~150 GB. Steady state across all ranks afterward: ~0
+        incremental thanks to MAP_SHARED in load_mmap.
+        """
+        import fcntl
+        import gc
+        import json as _json
+
+        ready = os.path.join(cache_dir, "_READY")
+        if os.path.exists(ready):
+            return
+        os.makedirs(cache_dir, exist_ok=True)
+        lock_path = os.path.join(cache_dir, "_lock")
+        with open(lock_path, "w") as lf:
+            logger.info(f"Acquiring build lock for {cache_dir}...")
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                if os.path.exists(ready):
+                    return
+                parquet_path = os.path.join(processed_dir, "train_sessions.parquet")
+                logger.info(
+                    f"Building flat-event cache from {parquet_path} "
+                    f"(column-at-a-time, ~150 GB peak RAM)"
+                )
+
+                # Step 1: read + sort. List columns stay nested at this stage.
+                sessions = pl.read_parquet(parquet_path).sort(["uid", "session_id"])
+                logger.info(f"Sessions sorted: {sessions.shape}")
+
+                # Per-session lengths + uids — used to derive flat_uid via
+                # np.repeat (cheap) without exploding the whole DF at once.
+                lengths = (
+                    sessions.select(pl.col("item_ids").list.len())
+                    .to_numpy()
+                    .reshape(-1)
+                    .astype(np.int64)
+                )
+                session_uids = sessions["uid"].to_numpy().astype(np.int64)
+                N = int(lengths.sum())
+                num_users = int(np.unique(session_uids).shape[0])
+                logger.info(f"Total events: {N:,}, users: {num_users:,}")
+
+                # Step 2: column-at-a-time explode → save → drop.
+                # uid is per-session scalar; expand via np.repeat.
+                flat_uid = np.repeat(session_uids, lengths).astype(np.int64)
+                np.save(os.path.join(cache_dir, "flat_uid.npy"), flat_uid)
+                del flat_uid, session_uids, lengths
+                gc.collect()
+                logger.info("Wrote flat_uid.npy")
+
+                # Derived columns flat_is_listen_plus/like/skip depend on
+                # event_types + played_ratio. Save those two first, then
+                # derive the bools from the mmaps.
+                _list_cols = [
+                    ("item_ids", "flat_item_ids", np.int64),
+                    ("timestamps", "flat_timestamps", np.int64),
+                    ("event_types", "flat_event_types", np.int64),
+                    ("is_organic", "flat_is_organic", np.int8),
+                    ("played_ratio_pct", "flat_played_ratio", np.float32),
+                ]
+                for src_col, dst_name, dtype in _list_cols:
+                    exploded = sessions.select(pl.col(src_col).explode())
+                    arr = exploded[src_col].to_numpy().astype(dtype, copy=False)
+                    if dtype == np.float32:
+                        np.nan_to_num(arr, copy=False, nan=0.0)
+                    np.save(os.path.join(cache_dir, f"{dst_name}.npy"), arr)
+                    del exploded, arr
+                    gc.collect()
+                    logger.info(f"Wrote {dst_name}.npy")
+
+                # Drop the sessions DF now that all source columns are on disk.
+                del sessions
+                gc.collect()
+
+                # Step 3: derive bool flags from the just-written mmaps.
+                event_types = _load_npy_readonly(
+                    os.path.join(cache_dir, "flat_event_types.npy")
+                )
+                played_ratio = _load_npy_readonly(
+                    os.path.join(cache_dir, "flat_played_ratio.npy")
+                )
+                is_listen = event_types == LISTEN_TYPE
+                np.save(
+                    os.path.join(cache_dir, "flat_is_listen_plus.npy"),
+                    is_listen & (played_ratio >= LISTEN_PLUS_THRESHOLD),
+                )
+                np.save(
+                    os.path.join(cache_dir, "flat_is_like.npy"),
+                    event_types == LIKE_TYPE,
+                )
+                np.save(
+                    os.path.join(cache_dir, "flat_is_skip.npy"),
+                    is_listen & (played_ratio < LISTEN_PLUS_THRESHOLD),
+                )
+                del is_listen, played_ratio
+                gc.collect()
+                logger.info("Wrote flat_is_listen_plus/like/skip.npy")
+
+                # user_start / user_end / unique_uids from flat_uid mmap.
+                flat_uid = _load_npy_readonly(
+                    os.path.join(cache_dir, "flat_uid.npy")
+                )
+                uid_changes = np.where(np.diff(flat_uid) != 0)[0] + 1
+                starts = np.concatenate([[0], uid_changes])
+                ends = np.concatenate([uid_changes, [len(flat_uid)]])
+                uid_vals = flat_uid[starts]
+                max_uid = int(uid_vals.max()) + 1
+                user_start = np.full(max_uid, -1, dtype=np.int64)
+                user_end = np.full(max_uid, -1, dtype=np.int64)
+                user_start[uid_vals] = starts
+                user_end[uid_vals] = ends
+                np.save(os.path.join(cache_dir, "user_start.npy"), user_start)
+                np.save(os.path.join(cache_dir, "user_end.npy"), user_end)
+                np.save(os.path.join(cache_dir, "unique_uids.npy"), uid_vals)
+                logger.info("Wrote user_start/end/unique_uids.npy")
+
+                # Positions: LISTEN events with ≥history_length prior history.
+                # Done now (before dropping user_start) so all sibling ranks
+                # just mmap the result instead of each running a 75 GB build.
+                user_start_per_event = user_start[flat_uid]
+                idx = np.arange(len(flat_uid), dtype=np.int64)
+                keep = (idx - user_start_per_event >= history_length) & (
+                    event_types == LISTEN_TYPE
+                )
+                positions = np.where(keep)[0].astype(np.int64)
+                np.save(
+                    os.path.join(cache_dir, f"positions_L{history_length}.npy"),
+                    positions,
+                )
+                logger.info(
+                    f"Wrote positions_L{history_length}.npy: {len(positions):,}"
+                )
+                del (
+                    flat_uid, event_types, user_start, user_end, uid_vals,
+                    starts, ends, uid_changes, idx, user_start_per_event,
+                    keep, positions,
+                )
+                gc.collect()
+
+                # Meta + sentinel — written last; readers gate on _READY.
+                with open(os.path.join(cache_dir, "store_meta.json"), "w") as f:
+                    _json.dump(
+                        {"num_users": num_users, "total_events": N}, f
+                    )
+                open(os.path.join(cache_dir, "_READY"), "w").close()
+                logger.info(f"Cache build complete: {cache_dir}")
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
 
     def _load_metadata(self, metadata_dir: str) -> None:
         item_pop_path = os.path.join(metadata_dir, "item_popularity.npy")
@@ -161,31 +411,6 @@ class DLRMv3YambdaDataset(DLRMv3RandomDataset):
         valid = album_map.filter(pl.col("item_id") < n_items)
         self.item_to_album[valid["item_id"].to_numpy()] = valid["album_id"].to_numpy()
         self.num_items: int = n_items
-
-    def _build_sample_positions(self) -> None:
-        """Restrict anchors to LISTEN events (label = listen_plus bit there is
-        a real 0/1 binary signal; LIKE/DISLIKE events have no played_ratio)."""
-        L = self._history_length
-        starts = self.store.user_start
-        ends = self.store.user_end
-        # Need at least L preceding events per user.
-        valid_users = np.where((ends > 0) & (ends - starts > L))[0]
-        chunks: List[np.ndarray] = []
-        for uid in valid_users:
-            s = int(starts[uid]) + L
-            e = int(ends[uid])
-            if s >= e:
-                continue
-            ev = self.store.flat_event_types[s:e]
-            local_pos = np.where(ev == LISTEN_TYPE)[0]
-            if local_pos.size == 0:
-                continue
-            chunks.append(local_pos + s)
-        if chunks:
-            self._positions: np.ndarray = np.concatenate(chunks)
-        else:
-            self._positions = np.empty(0, dtype=np.int64)
-        logger.info(f"Valid yambda training positions: {len(self._positions):,}")
 
     def get_item_count(self) -> int:
         return int(len(self._positions))
